@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class Discovery(
     context: Context,
-    private val port: Int,
+    private val servicePort: Int,
     private val myId: Int,
 ) {
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -37,7 +37,7 @@ class Discovery(
             val info = NsdServiceInfo().apply {
                 serviceName = "PI-" + Integer.toHexString(myId)
                 serviceType = SERVICE_TYPE
-                setPort(port)
+                port = servicePort
             }
             val reg = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(info: NsdServiceInfo) {}

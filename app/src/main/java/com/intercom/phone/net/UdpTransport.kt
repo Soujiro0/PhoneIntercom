@@ -10,10 +10,10 @@ import java.net.NetworkInterface
 import java.net.SocketException
 
 /**
- * One UDP socket on [port] carries everything: broadcast HELLOs, unicast HELLOs and audio.
+ * One UDP socket on [listenPort] carries everything: broadcast HELLOs, unicast HELLOs and audio.
  */
 class UdpTransport(
-    private val port: Int,
+    private val listenPort: Int,
     private val onPacket: (data: ByteArray, length: Int, from: InetAddress) -> Unit,
 ) {
     @Volatile private var socket: DatagramSocket? = null
@@ -25,7 +25,7 @@ class UdpTransport(
             broadcast = true
             receiveBufferSize = 256 * 1024
             sendBufferSize = 256 * 1024
-            bind(InetSocketAddress(port))
+            bind(InetSocketAddress(listenPort))
         }
         socket = s
         thread = Thread({ receiveLoop(s) }, "intercom-udp-rx").apply {
@@ -53,7 +53,7 @@ class UdpTransport(
     fun send(data: ByteArray, to: InetAddress) {
         val s = socket ?: return
         try {
-            s.send(DatagramPacket(data, data.size, to, port))
+            s.send(DatagramPacket(data, data.size, to, listenPort))
         } catch (e: Exception) {
             // Peers come and go; a failed send to one of them is not fatal.
             Log.v(TAG, "send to $to failed: ${e.message}")
