@@ -88,7 +88,7 @@ class UdpTransport(
 
         private fun interfaces(): List<NetworkInterface> = try {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter {
-                it.isUp && !it.isLoopback && !it.name.startsWith("rmnet") && !it.name.startsWith("dummy")
+                it.isUp && !it.isLoopback && !it.name.startsWith("rmnet") && !it.name.startsWith("ccmni") && !it.name.startsWith("dummy")
             }
         } catch (e: Exception) {
             emptyList()

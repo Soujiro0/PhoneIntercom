@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -45,6 +46,8 @@ class IntercomEngine(context: Context) {
     }
 
     private val peers = ConcurrentHashMap<Int, Peer>()
+    /** Addresses learned from other peers' PEERS packets, with the time we heard of them. */
+    private val gossip = ConcurrentHashMap<InetAddress, Long>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val transport = UdpTransport(PORT, ::onPacket)
@@ -76,9 +79,11 @@ class IntercomEngine(context: Context) {
         scope.launch(Dispatchers.IO) {
             while (isActive) {
                 sendHelloToAll()
+                sendPeerList()
                 c.localIps.value = UdpTransport.localIpv4().map { it.hostAddress ?: "" }
                 val now = System.currentTimeMillis()
                 peers.values.removeAll { now - it.lastSeen > PEER_TIMEOUT_MS }
+                gossip.entries.removeAll { now - it.value > GOSSIP_TIMEOUT_MS }
                 delay(HELLO_INTERVAL_MS)
             }
         }
@@ -131,11 +136,23 @@ class IntercomEngine(context: Context) {
         val targets = LinkedHashSet<InetAddress>()
         targets += UdpTransport.broadcastAddresses()
         targets += discovery.candidates
+        targets += gossip.keys
+        c.groupOwnerAddress.value?.let { targets += it } // Wi-Fi Direct host
         for (ip in c.manualPeers.value) {
             runCatching { InetAddress.getByName(ip.trim()) }.getOrNull()?.let { targets += it }
         }
         peers.values.mapNotNullTo(targets) { it.address }
         for (t in targets) transport.send(hello, t)
+    }
+
+    /** Tell every peer about the others, so phones that can't hear each other's broadcasts still meet. */
+    private fun sendPeerList() {
+        val addresses = peers.values.mapNotNull { it.address as? Inet4Address }
+        if (addresses.size < 2) return
+        val pkt = Packet.encode(
+            Packet.TYPE_PEERS, channelHash, myId, 0, 0, Packet.encodePeers(addresses.map { it.address }),
+        )
+        for (a in addresses) transport.send(pkt, a)
     }
 
     private fun onMicFrame(samples: ShortArray, voice: Boolean, level: Float) {
@@ -180,6 +197,11 @@ class IntercomEngine(context: Context) {
                 peer.pttMode = d.flags and Packet.FLAG_PTT_MODE != 0
                 peer.jitter.put(d.seq, Packet.bytesToSamples(buf, d.payloadOffset, d.payloadLength))
             }
+            Packet.TYPE_PEERS -> {
+                for (ip in Packet.decodePeers(buf, d.payloadOffset, d.payloadLength)) {
+                    runCatching { InetAddress.getByAddress(ip) }.getOrNull()?.let { gossip[it] = now }
+                }
+            }
             Packet.TYPE_BYE -> {
                 peers.remove(d.senderId)?.let { Log.i(TAG, "peer left: ${it.name}") }
             }
@@ -191,5 +213,6 @@ class IntercomEngine(context: Context) {
         const val PORT = 47800
         private const val HELLO_INTERVAL_MS = 2000L
         private const val PEER_TIMEOUT_MS = 6000L
+        private const val GOSSIP_TIMEOUT_MS = 10_000L
     }
 }

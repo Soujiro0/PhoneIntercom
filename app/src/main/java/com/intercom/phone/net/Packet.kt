@@ -11,6 +11,7 @@ import java.nio.ByteOrder
  * HELLO payload: UTF-8 display name.
  * AUDIO payload: 16 kHz mono PCM16 little-endian samples (one 20 ms frame = 640 bytes).
  * BYE   payload: empty.
+ * PEERS payload: count(1) + IPv4 addresses (4 bytes each) of the peers the sender knows.
  */
 object Packet {
     const val MAGIC: Int = 0x4943 // "IC"
@@ -20,6 +21,8 @@ object Packet {
     const val TYPE_HELLO = 1
     const val TYPE_AUDIO = 2
     const val TYPE_BYE = 3
+    const val TYPE_PEERS = 4
+    const val MAX_PEERS = 16
 
     const val FLAG_TALKING = 0x01
     const val FLAG_PTT_MODE = 0x02
@@ -80,6 +83,21 @@ object Packet {
         var end = MAX_NAME_BYTES
         while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
         return bytes.copyOf(end)
+    }
+
+    /** IPv4 addresses (4 bytes each) -> PEERS payload. */
+    fun encodePeers(addresses: List<ByteArray>): ByteArray {
+        val list = addresses.filter { it.size == 4 }.take(MAX_PEERS)
+        val out = ByteArray(1 + 4 * list.size)
+        out[0] = list.size.toByte()
+        list.forEachIndexed { i, a -> System.arraycopy(a, 0, out, 1 + 4 * i, 4) }
+        return out
+    }
+
+    fun decodePeers(buf: ByteArray, offset: Int, length: Int): List<ByteArray> {
+        if (length < 1) return emptyList()
+        val n = (buf[offset].toInt() and 0xFF).coerceAtMost((length - 1) / 4).coerceAtMost(MAX_PEERS)
+        return List(n) { i -> buf.copyOfRange(offset + 1 + 4 * i, offset + 5 + 4 * i) }
     }
 
     /** PCM16 samples -> little-endian bytes. */

@@ -34,6 +34,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,15 +49,29 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.intercom.phone.ConnectionMode
 import com.intercom.phone.IntercomController
 import com.intercom.phone.PeerInfo
 import com.intercom.phone.TalkMode
+import com.intercom.phone.net.NearbyHost
+import com.intercom.phone.net.NearbyRole
+import com.intercom.phone.net.WifiDirect
 
 private val Green = Color(0xFF43A047)
 private val Red = Color(0xFFE53935)
 
+/** What the screen can ask the activity to do. */
+class IntercomActions(
+    val joinWifi: () -> Unit,
+    val host: () -> Unit,
+    val joinNearby: (NearbyHost?) -> Unit,
+    val allowNearby: () -> Unit,
+    val leave: () -> Unit,
+    val nearbySupported: Boolean,
+)
+
 @Composable
-fun IntercomScreen(onJoin: () -> Unit, onLeave: () -> Unit) {
+fun IntercomScreen(actions: IntercomActions) {
     val c = IntercomController
     val running by c.running.collectAsStateWithLifecycle()
     val status by c.status.collectAsStateWithLifecycle()
@@ -74,7 +89,7 @@ fun IntercomScreen(onJoin: () -> Unit, onLeave: () -> Unit) {
             Text("Phone Intercom", fontSize = 26.sp, fontWeight = FontWeight.Bold)
             status?.let { Text(it, color = Red) }
 
-            if (!running) JoinSection(onJoin) else RunningHeader(onLeave)
+            if (!running) JoinSection(actions) else RunningHeader(actions.leave)
 
             HorizontalDivider()
             Text("Talk mode", style = MaterialTheme.typography.titleMedium)
@@ -111,10 +126,11 @@ fun IntercomScreen(onJoin: () -> Unit, onLeave: () -> Unit) {
 }
 
 @Composable
-private fun JoinSection(onJoin: () -> Unit) {
+private fun JoinSection(actions: IntercomActions) {
     val c = IntercomController
     val name by c.name.collectAsStateWithLifecycle()
     val channel by c.channel.collectAsStateWithLifecycle()
+    val connection by c.connectionMode.collectAsStateWithLifecycle()
     OutlinedTextField(
         value = name, onValueChange = { c.name.value = it.take(24) },
         label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -123,16 +139,92 @@ private fun JoinSection(onJoin: () -> Unit) {
         value = channel, onValueChange = { c.channel.value = it.take(24) },
         label = { Text("Channel") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
     )
+
+    Text("Connect over", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+            selected = connection == ConnectionMode.WIFI,
+            onClick = { c.connectionMode.value = ConnectionMode.WIFI },
+            label = { Text("Same Wi-Fi / hotspot") },
+        )
+        FilterChip(
+            selected = connection == ConnectionMode.NEARBY,
+            onClick = { c.connectionMode.value = ConnectionMode.NEARBY },
+            label = { Text("Nearby (Wi-Fi Direct)") },
+        )
+    }
+
+    if (connection == ConnectionMode.WIFI) {
+        Text(
+            "Phones on the same Wi-Fi or hotspot that use the same channel name hear each other. " +
+                "Connect your headset before or after joining.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(
+            onClick = actions.joinWifi,
+            enabled = channel.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) { Text("Join channel", fontSize = 18.sp) }
+    } else {
+        NearbySetup(actions, channel)
+    }
+}
+
+@Composable
+private fun NearbySetup(actions: IntercomActions, channel: String) {
+    val c = IntercomController
+    if (!actions.nearbySupported) {
+        Text("This phone doesn't support Wi-Fi Direct. Use Same Wi-Fi / hotspot instead.", color = Red)
+        return
+    }
+    val permission by c.nearbyPermission.collectAsStateWithLifecycle()
+    val visible by c.uiVisible.collectAsStateWithLifecycle()
+    val hosts by c.nearbyHosts.collectAsStateWithLifecycle()
+
+    // Look for nearby hosts while this screen is showing.
+    DisposableEffect(permission, visible) {
+        if (permission && visible) WifiDirect.startScan()
+        onDispose { WifiDirect.stopScan() }
+    }
+
     Text(
-        "Phones on the same Wi-Fi or hotspot that use the same channel name hear each other. " +
-            "Connect your headset before or after joining.",
+        "Phones connect straight to each other, no router needed, and each keeps its own mobile data " +
+            "for maps. Wi-Fi must be on, but you don't need to join a network. One phone taps Host; " +
+            "the others enter the same channel and tap Join, or pick it from the list below.",
         style = MaterialTheme.typography.bodySmall,
     )
-    Button(
-        onClick = onJoin,
-        enabled = channel.isNotBlank(),
-        modifier = Modifier.fillMaxWidth().height(52.dp),
-    ) { Text("Join channel", fontSize = 18.sp) }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = actions.host,
+            enabled = channel.isNotBlank(),
+            modifier = Modifier.weight(1f).height(52.dp),
+        ) { Text("Host", fontSize = 18.sp) }
+        Button(
+            onClick = { actions.joinNearby(null) },
+            enabled = channel.isNotBlank(),
+            modifier = Modifier.weight(1f).height(52.dp),
+        ) { Text("Join", fontSize = 18.sp) }
+    }
+
+    Text("Nearby intercoms", style = MaterialTheme.typography.titleMedium)
+    if (!permission) {
+        Text(
+            "Allow \"Nearby devices\" to see intercoms around you.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(onClick = actions.allowNearby) { Text("Allow") }
+    } else if (hosts.isEmpty()) {
+        Text("Searching… Hosts show up here once someone taps Host.", style = MaterialTheme.typography.bodySmall)
+    }
+    hosts.forEach { h ->
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text("\"${h.channel}\"", fontWeight = FontWeight.SemiBold)
+                Text("Hosted by ${h.hostName}", style = MaterialTheme.typography.bodySmall)
+            }
+            OutlinedButton(onClick = { actions.joinNearby(h) }) { Text("Join") }
+        }
+    }
 }
 
 @Composable
@@ -141,9 +233,18 @@ private fun RunningHeader(onLeave: () -> Unit) {
     val channel by c.channel.collectAsStateWithLifecycle()
     val name by c.name.collectAsStateWithLifecycle()
     val ips by c.localIps.collectAsStateWithLifecycle()
+    val role by c.nearbyRole.collectAsStateWithLifecycle()
+    val nearbyStatus by c.nearbyStatus.collectAsStateWithLifecycle()
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("On channel \"$channel\" as $name", fontWeight = FontWeight.SemiBold)
+            if (role != NearbyRole.NONE) {
+                Text(
+                    if (role == NearbyRole.HOST) "Nearby (Wi-Fi Direct) · host" else "Nearby (Wi-Fi Direct)",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                nearbyStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
             Text(
                 "This phone: " + ips.ifEmpty { listOf("no Wi-Fi address") }.joinToString(", "),
                 style = MaterialTheme.typography.bodySmall,
@@ -214,7 +315,7 @@ private fun PeersSection() {
     Text("Other phones (${peers.size})", style = MaterialTheme.typography.titleMedium)
     if (peers.isEmpty()) {
         Text(
-            "Looking for other phones… They must be on the same Wi-Fi or hotspot and channel. " +
+            "Looking for other phones… They must use the same channel and connection type. " +
                 "If none show up, add one by IP address below.",
             style = MaterialTheme.typography.bodySmall,
         )

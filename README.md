@@ -1,13 +1,17 @@
 # Phone Intercom
 
 Turn 2–4 Android phones into an intercom. Each person wears a Bluetooth or wired headset,
-all phones join the same Wi-Fi network (or one phone's hotspot), and everyone on the same
-channel hears each other. It needs no internet, no server and no account.
+and everyone on the same channel hears each other. It needs no internet, no server and no account.
+The phones connect in one of two ways:
+
+- **Nearby (Wi-Fi Direct):** phones connect straight to each other with no router. Each phone keeps
+  its **own mobile data** for maps and everything else.
+- **Same Wi-Fi / hotspot:** every phone joins the same Wi-Fi network or one phone's hotspot.
 
 ```
- Phone A ─┐                         ┌─ BT headset
- Phone B ─┼── same Wi-Fi / hotspot ─┼─ wired headset
- Phone C ─┘   (UDP mesh, no server) └─ ...
+ Phone A ─┐                                 ┌─ BT headset
+ Phone B ─┼── Wi-Fi Direct, or same Wi-Fi ─┼─ wired headset
+ Phone C ─┘     (UDP mesh, no server)     └─ ...
 ```
 
 ## Features
@@ -15,7 +19,7 @@ channel hears each other. It needs no internet, no server and no account.
 - **Headset routing:** Auto picks a Bluetooth headset, then a wired/USB headset, then the speaker. You can also choose the output by hand, and the app switches when a headset connects or disconnects.
 - **Works with the screen off:** a foreground service with wake and Wi-Fi locks.
 - **Push-to-talk inputs:** the on-screen hold button, a headset button (toggle), or a held volume key while the app is open.
-- **Discovery:** mDNS plus UDP broadcast, and you can add a phone by IP address when neither works.
+- **Discovery:** Wi-Fi Direct service discovery in Nearby mode, and mDNS plus UDP broadcast on Wi-Fi. Peers also share their peer lists with each other, and you can add a phone by IP address as a last resort.
 - **Channels:** several groups can share one Wi-Fi without hearing each other.
 - **Notification controls:** Mute, Talk and Leave.
 
@@ -25,10 +29,22 @@ channel hears each other. It needs no internet, no server and no account.
 3. Requires Android 8.0 (API 26) or newer.
 
 ## Use
+### Nearby (Wi-Fi Direct): keeps your mobile data for maps
+1. Turn Wi-Fi on. You don't need to connect to a network. Connect a headset to each phone.
+2. On every phone, open the app, enter a name and the **same channel name**, and choose **Nearby (Wi-Fi Direct)**.
+3. On one phone tap **Host**. On the others tap **Join**, or tap the host in the *Nearby intercoms* list.
+4. Allow microphone, nearby devices and Bluetooth access when asked. On Android 12 and older, Location must be on.
+
+If the host leaves, the others lose each other until someone taps Host again. A host running Android 9 or
+older has to accept a prompt when each phone joins.
+
+### Same Wi-Fi / hotspot
 1. Put every phone on the same Wi-Fi, or turn on a hotspot on one phone and join it from the others.
 2. Connect a headset to each phone.
-3. Open the app, enter a name and the **same channel name** on every phone, and tap **Join channel**.
+3. Open the app, enter a name and the **same channel name** on every phone, choose **Same Wi-Fi / hotspot**, and tap **Join channel**.
 4. Allow microphone access (and Bluetooth and notifications) when asked.
+
+### Then
 5. Pick **Open mic** or **Push-to-talk**. Other phones show up in the list, and a green dot means that person is talking.
 
 ### Tips
@@ -46,6 +62,7 @@ channel hears each other. It needs no internet, no server and no account.
 | `net/Packet.kt` | Wire format |
 | `net/UdpTransport.kt` | Socket, broadcast addresses |
 | `net/Discovery.kt` | mDNS / NSD |
+| `net/WifiDirect.kt`, `net/P2pNames.kt` | Nearby mode: host, join, discovery |
 | `audio/Capture.kt` | Mic + voice gate |
 | `audio/JitterBuffer.kt`, `audio/Mixer.kt`, `audio/Playback.kt` | Receive path |
 | `audio/AudioRouter.kt` | Headset / speaker routing |
@@ -63,6 +80,6 @@ Requires JDK 17+ and the Android SDK (platform 36).
 
 ## Limitations (v0.1)
 - Android only. Up to about 4 phones (full mesh).
-- Local network only, so it does not work over mobile data or the internet.
-- Audio is not encrypted. Anyone on the same Wi-Fi who knows the channel name can listen.
+- Phones must be within Wi-Fi range of each other (Nearby mode) or on the same network. It does not carry audio over the internet.
+- Audio is not encrypted. In Nearby mode the Wi-Fi Direct password comes from the channel name, so anyone who knows the channel can join.
 - The release APK is debug-signed.

@@ -20,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.intercom.phone.net.NearbyRole
+import com.intercom.phone.net.WifiDirect
 import com.intercom.phone.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +77,10 @@ class IntercomService : Service() {
             engine = IntercomEngine(this).also { it.start() }
             c.running.value = true
             c.status.value = null
+            if (c.connectionMode.value == ConnectionMode.NEARBY) {
+                WifiDirect.init(this)
+                WifiDirect.start(c.nearbyRole.value, c.nearbyTarget.value)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "engine start failed", e)
             c.status.value = "Could not start: ${e.message}"
@@ -93,6 +99,8 @@ class IntercomService : Service() {
 
     override fun onDestroy() {
         scope?.cancel()
+        WifiDirect.stop()
+        c.nearbyRole.value = NearbyRole.NONE
         engine?.stop()
         engine = null
         session?.release()
@@ -186,6 +194,11 @@ class IntercomService : Service() {
         val peerCount = c.peers.value.size
         val text = buildString {
             append("Channel \"${c.channel.value}\" · ")
+            when (c.nearbyRole.value) {
+                NearbyRole.HOST -> append("hosting nearby · ")
+                NearbyRole.CLIENT -> append("nearby · ")
+                NearbyRole.NONE -> Unit
+            }
             append(if (peerCount == 1) "1 other phone" else "$peerCount other phones")
             if (c.muted.value) append(" · muted")
             else if (ptt) append(if (c.pttPressed.value) " · TALKING" else " · push-to-talk")

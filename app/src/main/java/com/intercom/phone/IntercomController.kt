@@ -3,6 +3,8 @@ package com.intercom.phone
 import android.content.Context
 import android.os.Build
 import com.intercom.phone.audio.AudioRoute
+import com.intercom.phone.net.NearbyHost
+import com.intercom.phone.net.NearbyRole
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,8 +13,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import java.net.InetAddress
 
 enum class TalkMode { OPEN, PTT }
+
+/** How the phones reach each other. */
+enum class ConnectionMode { WIFI, NEARBY }
 
 data class PeerInfo(
     val id: Int,
@@ -36,6 +42,7 @@ object IntercomController {
     val volume = MutableStateFlow(1f)
     val sensitivity = MutableStateFlow(0.5f)
     val manualPeers = MutableStateFlow<Set<String>>(emptySet())
+    val connectionMode = MutableStateFlow(ConnectionMode.WIFI)
 
     // Live state
     val running = MutableStateFlow(false)
@@ -48,6 +55,15 @@ object IntercomController {
     val activeOutput = MutableStateFlow("")
     val localIps = MutableStateFlow<List<String>>(emptyList())
     val status = MutableStateFlow<String?>(null)
+
+    // Nearby (Wi-Fi Direct)
+    val nearbyRole = MutableStateFlow(NearbyRole.NONE)
+    val nearbyTarget = MutableStateFlow<NearbyHost?>(null)
+    val nearbyStatus = MutableStateFlow<String?>(null)
+    val nearbyHosts = MutableStateFlow<List<NearbyHost>>(emptyList())
+    val nearbyPermission = MutableStateFlow(false)
+    val groupOwnerAddress = MutableStateFlow<InetAddress?>(null)
+    val uiVisible = MutableStateFlow(false)
 
     private var initialised = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -65,6 +81,8 @@ object IntercomController {
         volume.value = p.getFloat("volume", volume.value)
         sensitivity.value = p.getFloat("sensitivity", sensitivity.value)
         manualPeers.value = p.getStringSet("manualPeers", emptySet())!!.toSet()
+        connectionMode.value = runCatching { ConnectionMode.valueOf(p.getString("connectionMode", "")!!) }
+            .getOrDefault(connectionMode.value)
 
         fun <T> StateFlow<T>.persist(save: (T) -> Unit) = drop(1).onEach(save).launchIn(scope)
         name.persist { p.edit().putString("name", it).apply() }
@@ -75,6 +93,7 @@ object IntercomController {
         volume.persist { p.edit().putFloat("volume", it).apply() }
         sensitivity.persist { p.edit().putFloat("sensitivity", it).apply() }
         manualPeers.persist { p.edit().putStringSet("manualPeers", it).apply() }
+        connectionMode.persist { p.edit().putString("connectionMode", it.name).apply() }
     }
 
     /** Headset or notification button: talk toggle in push-to-talk mode, mute toggle in open mode. */

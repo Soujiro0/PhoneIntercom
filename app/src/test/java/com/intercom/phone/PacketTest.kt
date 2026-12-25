@@ -57,6 +57,25 @@ class PacketTest {
     }
 
     @Test
+    fun peersRoundTripAndCap() {
+        val ips = (1..20).map { byteArrayOf(192.toByte(), 168.toByte(), 49, it.toByte()) }
+        val payload = Packet.encodePeers(ips)
+        val pkt = Packet.encode(Packet.TYPE_PEERS, 1, 2, 0, 0, payload)
+        val d = Packet.decode(pkt, pkt.size)!!
+        val back = Packet.decodePeers(pkt, d.payloadOffset, d.payloadLength)
+        assertEquals(Packet.MAX_PEERS, back.size)
+        assertArrayEquals(ips[0], back[0])
+        assertArrayEquals(ips[15], back[15])
+    }
+
+    @Test
+    fun peersDecodeIgnoresTruncatedPayload() {
+        val payload = byteArrayOf(5, 10, 0, 0, 1, 10, 0) // claims 5, holds 1.5
+        assertEquals(1, Packet.decodePeers(payload, 0, payload.size).size)
+        assertEquals(0, Packet.decodePeers(payload, 0, 0).size)
+    }
+
+    @Test
     fun seqDiffWraps() {
         assertEquals(1, Packet.seqDiff(0, 0xFFFF))
         assertEquals(-1, Packet.seqDiff(0xFFFF, 0))
