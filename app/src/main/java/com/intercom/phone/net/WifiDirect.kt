@@ -19,8 +19,13 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.intercom.phone.IntercomController
+import kotlin.random.Random
 
-enum class NearbyRole { NONE, HOST, CLIENT }
+/** AUTO = one-tap Start: join a host for this channel if one is nearby, otherwise become the host. */
+enum class NearbyRole { NONE, AUTO, HOST, CLIENT }
+
+/** What the UI shows. */
+enum class NearbyPhase { IDLE, SEARCHING, STARTING, HOSTING, CONNECTING, CONNECTED }
 
 /** An intercom host found nearby through Wi-Fi Direct service discovery. */
 data class NearbyHost(
@@ -29,6 +34,8 @@ data class NearbyHost(
     val hostName: String,
     /** Host runs Android 9 or older: its group name is random, so join by device address. */
     val legacy: Boolean,
+    /** Random number the host picked when it started; the lower one wins if two phones host at once. */
+    val token: Long,
     val seenAt: Long,
 )
 
@@ -47,7 +54,10 @@ object WifiDirect {
     private const val INSTANCE = "PhoneIntercom"
     private const val CONNECT_TIMEOUT_MS = 25_000L
     private const val SCAN_INTERVAL_MS = 20_000L
+    private const val AUTO_SCAN_INTERVAL_MS = 6_000L
     private const val HOST_EXPIRY_MS = 90_000L
+    private const val FRESH_HOST_MS = 30_000L
+    private const val AUTO_SEARCH_MS = 7_000L
 
     private val c = IntercomController
     private val handler = Handler(Looper.getMainLooper())
@@ -56,9 +66,13 @@ object WifiDirect {
     private var channel: WifiP2pManager.Channel? = null
 
     private var role = NearbyRole.NONE
+    /** Started with one-tap Start: may switch between host and client by itself. */
+    private var auto = false
     private var target: NearbyHost? = null
     private var scanning = false
     private var connected = false
+    private var myToken = 0L
+    private var clientCount = 0
 
     fun init(context: Context) {
         if (app != null) return
@@ -93,6 +107,16 @@ object WifiDirect {
         return ch
     }
 
+    private fun setRole(r: NearbyRole) {
+        role = r
+        c.nearbyRole.value = r
+    }
+
+    private fun status(phase: NearbyPhase, text: String?) {
+        c.nearbyPhase.value = phase
+        c.nearbyStatus.value = text
+    }
+
     // ---- public API -----------------------------------------------------------------
 
     /** Look for nearby hosts (while the setup screen is visible). */
@@ -117,14 +141,16 @@ object WifiDirect {
     /** Called by the service when the intercom starts in Nearby mode. */
     fun start(newRole: NearbyRole, joinTarget: NearbyHost?) {
         if (manager == null) {
-            c.nearbyStatus.value = "This phone doesn't support Wi-Fi Direct."
+            status(NearbyPhase.IDLE, "This phone doesn't support Wi-Fi Direct.")
             return
         }
         stopScan()
-        role = newRole
+        auto = newRole == NearbyRole.AUTO
         target = joinTarget
         connected = false
+        clientCount = 0
         when (newRole) {
+            NearbyRole.AUTO -> startAuto()
             NearbyRole.HOST -> startHost()
             NearbyRole.CLIENT -> startClient()
             NearbyRole.NONE -> Unit
@@ -133,23 +159,59 @@ object WifiDirect {
 
     fun stop() {
         val was = role
-        role = NearbyRole.NONE
+        setRole(NearbyRole.NONE)
+        auto = false
         target = null
         connected = false
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(connectTimeout)
         handler.removeCallbacks(clientRetry)
         handler.removeCallbacks(hostRetry)
+        handler.removeCallbacks(autoDecide)
         c.groupOwnerAddress.value = null
-        c.nearbyStatus.value = null
+        status(NearbyPhase.IDLE, null)
         if (was == NearbyRole.NONE) return
         val m = manager ?: return
         val ch = ensureChannel() ?: return
         m.clearLocalServices(ch, null)
+        m.clearServiceRequests(ch, null)
         m.stopPeerDiscovery(ch, null)
         if (was == NearbyRole.CLIENT) m.cancelConnect(ch, null)
         m.removeGroup(ch, null)
     }
+
+    // ---- one-tap Start --------------------------------------------------------------
+
+    private val autoDecide = Runnable {
+        if (role == NearbyRole.AUTO) {
+            Log.i(TAG, "no host found for this channel, hosting")
+            startHost()
+        }
+    }
+
+    private fun startAuto() {
+        setRole(NearbyRole.AUTO)
+        target = null
+        status(NearbyPhase.SEARCHING, "Looking for phones on \"${c.channel.value}\" nearby…")
+        val now = System.currentTimeMillis()
+        val known = c.nearbyHosts.value.firstOrNull { now - it.seenAt < FRESH_HOST_MS && sameChannel(it) }
+        if (known != null) {
+            joinFound(known)
+            return
+        }
+        scanTick()
+        // A little randomness, so two phones pressing Start together rarely both host.
+        handler.postDelayed(autoDecide, AUTO_SEARCH_MS + Random.nextLong(0, 2_000))
+    }
+
+    private fun joinFound(host: NearbyHost) {
+        handler.removeCallbacks(autoDecide)
+        target = host
+        startClient()
+    }
+
+    private fun sameChannel(h: NearbyHost) =
+        P2pNames.networkName(h.channel) == P2pNames.networkName(c.channel.value)
 
     // ---- host -----------------------------------------------------------------------
 
@@ -170,7 +232,11 @@ object WifiDirect {
     private fun startHost() {
         val m = manager ?: return
         val ch = ensureChannel() ?: return
-        c.nearbyStatus.value = "Starting Wi-Fi Direct group…"
+        setRole(NearbyRole.HOST)
+        myToken = Random.nextLong(1, Long.MAX_VALUE)
+        connected = false
+        clientCount = 0
+        status(NearbyPhase.STARTING, null)
         // Clear any group left over from before, then create ours.
         m.removeGroup(ch, done { createGroup() })
     }
@@ -183,8 +249,6 @@ object WifiDirect {
         val listener = object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 // "connected" is set once the group has actually formed (onConnectionInfo).
-                c.nearbyStatus.value = "Hosting \"$chan\" over Wi-Fi Direct. On the other phones choose " +
-                    "Nearby, enter the same channel and tap Join."
                 advertise()
                 scanTick() // keeps this phone discoverable
                 handler.removeCallbacks(hostRetry)
@@ -192,7 +256,7 @@ object WifiDirect {
             }
 
             override fun onFailure(reason: Int) {
-                c.nearbyStatus.value = "Could not start Wi-Fi Direct (${reasonText(reason)}). Retrying…"
+                status(NearbyPhase.STARTING, "Could not start Wi-Fi Direct (${reasonText(reason)}). Retrying…")
                 handler.postDelayed(hostRetry, 5_000)
             }
         }
@@ -214,9 +278,26 @@ object WifiDirect {
             "ch" to c.channel.value.trim().take(24),
             "n" to c.name.value.trim().take(20),
             "l" to if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) "1" else "0",
+            "t" to myToken.toString(),
         )
         val info = WifiP2pDnsSdServiceInfo.newInstance(INSTANCE, SERVICE_TYPE, record)
         m.clearLocalServices(ch, done { m.addLocalService(ch, info, log("addLocalService")) })
+    }
+
+    /** Two phones hosting the same channel and nobody joined yet: the later one (higher token) joins the other. */
+    private fun maybeYieldTo(host: NearbyHost) {
+        if (role != NearbyRole.HOST || !auto || clientCount > 0) return
+        if (!sameChannel(host) || host.token == myToken) return
+        if (!P2pNames.shouldYield(myToken, host.token)) return
+        Log.i(TAG, "another phone is hosting this channel, joining it")
+        val m = manager
+        val ch = ensureChannel()
+        if (m != null && ch != null) m.clearLocalServices(ch, null)
+        handler.removeCallbacks(hostRetry)
+        setRole(NearbyRole.CLIENT)
+        connected = false
+        target = host
+        startClient()
     }
 
     // ---- client ---------------------------------------------------------------------
@@ -230,9 +311,13 @@ object WifiDirect {
     }
 
     private fun giveUpAndRetry() {
-        c.nearbyStatus.value = "No host found for \"${c.channel.value}\" yet. Check that one phone " +
-            "tapped Host with the same channel and is close by. Retrying…"
         manager?.let { m -> ensureChannel()?.let { m.cancelConnect(it, null) } }
+        if (auto) {
+            // The host may have left: search again, and host if nobody else does.
+            startAuto()
+            return
+        }
+        status(NearbyPhase.CONNECTING, "Can't reach the host of \"${c.channel.value}\". Retrying…")
         handler.postDelayed(clientRetry, 5_000)
     }
 
@@ -240,6 +325,7 @@ object WifiDirect {
     private fun startClient() {
         val m = manager ?: return
         val ch = ensureChannel() ?: return
+        setRole(NearbyRole.CLIENT)
         val chan = c.channel.value
         val t = target
         val config: WifiP2pConfig = if (t != null && (t.legacy || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)) {
@@ -254,14 +340,13 @@ object WifiDirect {
                 .setPassphrase(P2pNames.passphrase(chan))
                 .build()
         } else {
-            c.nearbyStatus.value = "On this Android version, pick the host from the Nearby list to join."
+            status(NearbyPhase.CONNECTING, "On this Android version, pick the host from the Nearby list.")
             return
         }
-        c.nearbyStatus.value = if (t != null && t.legacy) {
-            "Asking ${t.hostName}'s phone to let you in. Accept the prompt on that phone."
-        } else {
-            "Looking for the host of \"$chan\"…"
-        }
+        status(
+            NearbyPhase.CONNECTING,
+            if (t != null && t.legacy) "Accept the prompt on ${t.hostName}'s phone." else null,
+        )
         m.removeGroup(ch, done {
             if (role != NearbyRole.CLIENT) return@done
             m.connect(ch, config, object : WifiP2pManager.ActionListener {
@@ -271,7 +356,7 @@ object WifiDirect {
                 }
 
                 override fun onFailure(reason: Int) {
-                    c.nearbyStatus.value = "Could not connect (${reasonText(reason)}). Retrying…"
+                    status(NearbyPhase.CONNECTING, "Could not connect (${reasonText(reason)}). Retrying…")
                     handler.postDelayed(clientRetry, 5_000)
                 }
             })
@@ -294,34 +379,42 @@ object WifiDirect {
                     val m = manager ?: return
                     val ch = ensureChannel() ?: return
                     m.requestConnectionInfo(ch) { info -> onConnectionInfo(info) }
+                    if (role == NearbyRole.HOST) {
+                        m.requestGroupInfo(ch) { g -> clientCount = g?.clientList?.size ?: 0 }
+                    }
                 }
             }
         }
     }
 
     private fun onConnectionInfo(info: WifiP2pInfo?) {
-        if (role == NearbyRole.NONE) return
+        if (role == NearbyRole.NONE || role == NearbyRole.AUTO) return
         if (info != null && info.groupFormed) {
             c.groupOwnerAddress.value = info.groupOwnerAddress
             if (role == NearbyRole.CLIENT && !info.isGroupOwner && !connected) {
                 connected = true
                 handler.removeCallbacks(connectTimeout)
                 handler.removeCallbacks(clientRetry)
-                c.nearbyStatus.value = "Connected to the host over Wi-Fi Direct. Mobile data stays on for maps."
+                status(NearbyPhase.CONNECTED, null)
             }
-            if (role == NearbyRole.HOST && info.isGroupOwner) {
+            if (role == NearbyRole.HOST && info.isGroupOwner && !connected) {
                 connected = true
                 handler.removeCallbacks(hostRetry)
+                status(NearbyPhase.HOSTING, null)
             }
         } else {
             c.groupOwnerAddress.value = null
             if (!connected) return
             connected = false
             if (role == NearbyRole.CLIENT) {
-                c.nearbyStatus.value = "Lost the host. Reconnecting…"
-                handler.postDelayed(clientRetry, 3_000)
+                if (auto) {
+                    startAuto()
+                } else {
+                    status(NearbyPhase.CONNECTING, "Lost the host. Reconnecting…")
+                    handler.postDelayed(clientRetry, 3_000)
+                }
             } else {
-                c.nearbyStatus.value = "The Wi-Fi Direct group stopped. Restarting…"
+                status(NearbyPhase.STARTING, "The Wi-Fi Direct group stopped. Restarting…")
                 handler.postDelayed(hostRetry, 3_000)
             }
         }
@@ -331,13 +424,17 @@ object WifiDirect {
 
     private val scanRunnable = Runnable { scanTick() }
 
+    /** Looking for hosts: setup screen, one-tap Start, or a lonely host checking for a twin. */
+    private fun wantsServiceDiscovery() =
+        scanning || role == NearbyRole.AUTO || (role == NearbyRole.HOST && auto && clientCount == 0)
+
     private fun scanTick() {
         handler.removeCallbacks(scanRunnable)
-        if (!scanning && role != NearbyRole.HOST) return
+        if (!wantsServiceDiscovery() && role != NearbyRole.HOST) return
         val m = manager ?: return
         val ch = ensureChannel() ?: return
         m.discoverPeers(ch, log("discoverPeers"))
-        if (scanning) {
+        if (wantsServiceDiscovery()) {
             m.clearServiceRequests(ch, done {
                 m.addServiceRequest(ch, WifiP2pDnsSdServiceRequest.newInstance(), done {
                     m.discoverServices(ch, log("discoverServices"))
@@ -346,7 +443,8 @@ object WifiDirect {
             val now = System.currentTimeMillis()
             c.nearbyHosts.value = c.nearbyHosts.value.filter { now - it.seenAt < HOST_EXPIRY_MS }
         }
-        handler.postDelayed(scanRunnable, SCAN_INTERVAL_MS)
+        val interval = if (role == NearbyRole.AUTO) AUTO_SCAN_INTERVAL_MS else SCAN_INTERVAL_MS
+        handler.postDelayed(scanRunnable, interval)
     }
 
     private fun onTxtRecord(domain: String, txt: Map<String, String>, device: WifiP2pDevice) {
@@ -357,10 +455,16 @@ object WifiDirect {
             channel = chan,
             hostName = txt["n"]?.takeIf { it.isNotBlank() } ?: device.deviceName ?: "Phone",
             legacy = txt["l"] == "1",
+            token = txt["t"]?.toLongOrNull() ?: 0L,
             seenAt = System.currentTimeMillis(),
         )
+        if (role == NearbyRole.HOST && host.token == myToken) return // ourselves
         c.nearbyHosts.value = (c.nearbyHosts.value.filter { it.deviceAddress != host.deviceAddress } + host)
             .sortedBy { it.channel.lowercase() }
+        when {
+            role == NearbyRole.AUTO && sameChannel(host) -> joinFound(host)
+            role == NearbyRole.HOST -> maybeYieldTo(host)
+        }
     }
 
     // ---- helpers --------------------------------------------------------------------

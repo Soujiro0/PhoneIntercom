@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.intercom.phone.audio.AudioProfile
 import com.intercom.phone.net.NearbyRole
 import com.intercom.phone.net.WifiDirect
 import com.intercom.phone.ui.MainActivity
@@ -94,6 +95,7 @@ class IntercomService : Service() {
             .distinctUntilChanged()
             .onEach { updateNotification() }
             .launchIn(s)
+        combine(c.mode, c.audioProfile) { _, _ -> }.onEach { updateSessionActive() }.launchIn(s)
         return START_NOT_STICKY
     }
 
@@ -164,8 +166,16 @@ class IntercomService : Service() {
                 .setState(PlaybackStateCompat.STATE_PLAYING, 0, 1f)
                 .build(),
         )
-        ms.isActive = true
         session = ms
+        updateSessionActive()
+    }
+
+    /**
+     * Headset buttons go to the intercom only in push-to-talk, or in call mode (where music is paused anyway).
+     * In open mic with music playing, they keep controlling the music.
+     */
+    private fun updateSessionActive() {
+        session?.isActive = c.mode.value == TalkMode.PTT || c.audioProfile.value == AudioProfile.CALL
     }
 
     // ---- notification ---------------------------------------------------------------
@@ -196,7 +206,7 @@ class IntercomService : Service() {
             append("Channel \"${c.channel.value}\" · ")
             when (c.nearbyRole.value) {
                 NearbyRole.HOST -> append("hosting nearby · ")
-                NearbyRole.CLIENT -> append("nearby · ")
+                NearbyRole.CLIENT, NearbyRole.AUTO -> append("nearby · ")
                 NearbyRole.NONE -> Unit
             }
             append(if (peerCount == 1) "1 other phone" else "$peerCount other phones")

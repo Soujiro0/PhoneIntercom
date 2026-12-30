@@ -19,5 +19,11 @@ object P2pNames {
     fun passphrase(channel: String): String =
         "pi-" + hex(Packet.channelHash("p2p:" + channel.trim().lowercase()))
 
+    /**
+     * Two phones hosting the same channel: the one with the higher start token gives way and joins
+     * the other. Hosts from older versions advertise no token (0) and always win.
+     */
+    fun shouldYield(myToken: Long, otherToken: Long): Boolean = otherToken < myToken
+
     private fun hex(v: Int): String = v.toUInt().toString(16).padStart(8, '0')
 }

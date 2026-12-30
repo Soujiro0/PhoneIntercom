@@ -1,11 +1,16 @@
 package com.intercom.phone
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.util.Log
+import com.intercom.phone.audio.AudioProfile
 import com.intercom.phone.audio.AudioRouter
 import com.intercom.phone.audio.Capture
+import com.intercom.phone.audio.Cue
+import com.intercom.phone.audio.Cues
 import com.intercom.phone.audio.JitterBuffer
 import com.intercom.phone.audio.Playback
+import com.intercom.phone.audio.RouteState
 import com.intercom.phone.net.Discovery
 import com.intercom.phone.net.Packet
 import com.intercom.phone.net.UdpTransport
@@ -14,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
@@ -21,11 +27,14 @@ import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 /**
  * Wires mic -> UDP -> every peer, and UDP -> per-peer jitter buffer -> mixer -> headset.
+ * The audio pipeline (capture + playback) is rebuilt whenever the audio profile changes,
+ * e.g. a headset connects and the phone can leave call mode.
  */
 class IntercomEngine(context: Context) {
     private val app = context.applicationContext
@@ -42,6 +51,8 @@ class IntercomEngine(context: Context) {
         @Volatile var lastSeen: Long = 0
         @Volatile var lastAudio: Long = 0
         @Volatile var pttMode: Boolean = false
+        /** Set on the first HELLO, so the join tone plays once. */
+        @Volatile var announced: Boolean = false
         val jitter = JitterBuffer()
     }
 
@@ -52,28 +63,35 @@ class IntercomEngine(context: Context) {
 
     private val transport = UdpTransport(PORT, ::onPacket)
     private val discovery = Discovery(app, PORT, myId)
-    private val capture = Capture(::onMicFrame)
-    private val playback = Playback { peers.values.map { it.jitter } }
-    private val router = AudioRouter(app) { available, active ->
-        c.availableRoutes.value = available
-        c.activeOutput.value = active
-    }
+    private val cues = Cues()
+
+    // Audio pipeline, rebuilt on profile changes (always on audioExecutor after start()).
+    private val audioExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var capture: Capture? = null
+    @Volatile private var playback: Playback? = null
+    @Volatile private var profile: AudioProfile? = null
+    @Volatile private var preferredOutput: AudioDeviceInfo? = null
+    @Volatile private var started = false
+
+    private val router = AudioRouter(app, ::onRoute)
 
     fun start() {
         try {
-            router.start(c.route.value)
+            router.start(c.audioMode.value, c.route.value)
             transport.start()
             discovery.start()
-            playback.start()
-            capture.start()
+            startAudio(profile ?: AudioProfile.CALL) // the router has reported the profile by now
+            started = true
         } catch (e: Exception) {
             stop()
             throw e
         }
 
-        c.route.onEach { router.setRoute(it) }.launchIn(scope)
-        c.volume.onEach { playback.gain = it }.launchIn(scope)
-        c.sensitivity.onEach { capture.sensitivity = it }.launchIn(scope)
+        c.route.drop(1).onEach { router.setRoute(it) }.launchIn(scope)
+        c.audioMode.drop(1).onEach { router.setMode(it) }.launchIn(scope)
+        c.volume.onEach { playback?.gain = it }.launchIn(scope)
+        c.duckMusic.onEach { playback?.duckMusic = it }.launchIn(scope)
+        c.sensitivity.onEach { capture?.sensitivity = it }.launchIn(scope)
 
         // HELLO every 2 s, plus peer timeouts.
         scope.launch(Dispatchers.IO) {
@@ -82,7 +100,13 @@ class IntercomEngine(context: Context) {
                 sendPeerList()
                 c.localIps.value = UdpTransport.localIpv4().map { it.hostAddress ?: "" }
                 val now = System.currentTimeMillis()
-                peers.values.removeAll { now - it.lastSeen > PEER_TIMEOUT_MS }
+                val gone = peers.values.filter { now - it.lastSeen > PEER_TIMEOUT_MS }
+                for (p in gone) {
+                    if (peers.remove(p.id) != null && p.announced) {
+                        Log.i(TAG, "peer timed out: ${p.name}")
+                        cues.play(Cue.LEAVE)
+                    }
+                }
                 gossip.entries.removeAll { now - it.value > GOSSIP_TIMEOUT_MS }
                 delay(HELLO_INTERVAL_MS)
             }
@@ -92,6 +116,7 @@ class IntercomEngine(context: Context) {
             while (isActive) {
                 val now = System.currentTimeMillis()
                 c.peers.value = peers.values
+                    .filter { it.announced }
                     .sortedBy { it.name.lowercase() }
                     .map {
                         PeerInfo(
@@ -112,9 +137,10 @@ class IntercomEngine(context: Context) {
             val bye = Packet.encode(Packet.TYPE_BYE, channelHash, myId, 0, 0)
             peers.values.forEach { p -> p.address?.let { transport.send(bye, it) } }
         }
+        started = false
         scope.cancel()
-        capture.stop()
-        playback.stop()
+        runCatching { audioExecutor.submit { stopAudio() }.get() }
+        audioExecutor.shutdown()
         discovery.stop()
         transport.stop()
         router.stop()
@@ -122,6 +148,61 @@ class IntercomEngine(context: Context) {
         c.peers.value = emptyList()
         c.transmitting.value = false
         c.micLevel.value = 0f
+    }
+
+    // ---- audio pipeline -------------------------------------------------------------
+
+    /** Router callback (main thread). */
+    private fun onRoute(state: RouteState) {
+        c.availableRoutes.value = state.available
+        c.activeOutput.value = state.output
+        c.micSource.value = state.mic
+        c.audioProfile.value = state.profile
+        preferredOutput = state.preferredOutput
+        if (!started) {
+            profile = state.profile // start() builds the pipeline with it
+            return
+        }
+        if (state.profile != profile) {
+            Log.i(TAG, "audio profile ${profile} -> ${state.profile}")
+            audioExecutor.execute {
+                try {
+                    startAudio(state.profile)
+                } catch (e: Exception) {
+                    Log.e(TAG, "audio restart failed", e)
+                    c.status.value = "Audio problem: ${e.message}"
+                }
+            }
+        } else {
+            playback?.preferredDevice = state.preferredOutput
+        }
+    }
+
+    private fun startAudio(p: AudioProfile) {
+        stopAudio()
+        val pb = Playback(app, p, cues) { peers.values.map { it.jitter } }.apply {
+            gain = c.volume.value
+            duckMusic = c.duckMusic.value
+            preferredDevice = preferredOutput
+        }
+        pb.start()
+        playback = pb
+        val cap = Capture(p, ::onMicFrame).apply { sensitivity = c.sensitivity.value }
+        try {
+            cap.start()
+        } catch (e: Exception) {
+            stopAudio()
+            throw e
+        }
+        capture = cap
+        profile = p
+    }
+
+    private fun stopAudio() {
+        capture?.stop()
+        capture = null
+        playback?.stop()
+        playback = null
     }
 
     // ---- sending --------------------------------------------------------------------
@@ -155,14 +236,20 @@ class IntercomEngine(context: Context) {
         for (a in addresses) transport.send(pkt, a)
     }
 
-    private fun onMicFrame(samples: ShortArray, voice: Boolean, level: Float) {
+    private fun onMicFrame(samples: ShortArray, voice: Boolean, level: Float, preRoll: List<ShortArray>) {
         c.micLevel.value = level
         val ptt = c.mode.value == TalkMode.PTT
-        val send = !c.muted.value && (if (ptt) c.pttPressed.value else voice)
+        val wantsToSend = !c.muted.value && (if (ptt) c.pttPressed.value else voice)
+        val send = wantsToSend && peers.isNotEmpty()
         if (c.transmitting.value != send) c.transmitting.value = send
-        if (!send || peers.isEmpty()) return
+        if (!send) return
 
         val flags = Packet.FLAG_TALKING or (if (ptt) Packet.FLAG_PTT_MODE else 0)
+        if (!ptt) for (f in preRoll) sendAudio(f, flags)
+        sendAudio(samples, flags)
+    }
+
+    private fun sendAudio(samples: ShortArray, flags: Int) {
         val pkt = Packet.encode(
             Packet.TYPE_AUDIO, channelHash, myId,
             seq.getAndIncrement() and 0xFFFF, flags, Packet.samplesToBytes(samples),
@@ -184,10 +271,12 @@ class IntercomEngine(context: Context) {
                 peer.name = String(buf, d.payloadOffset, d.payloadLength, Charsets.UTF_8).ifBlank { "Phone" }
                 peer.pttMode = d.flags and Packet.FLAG_PTT_MODE != 0
                 peer.lastSeen = now
-                if (isNew) {
+                if (!peer.announced) {
+                    peer.announced = true
                     Log.i(TAG, "peer joined: ${peer.name} @ $from")
-                    transport.send(helloPacket(), from) // answer at once so both sides list each other fast
+                    cues.play(Cue.JOIN)
                 }
+                if (isNew) transport.send(helloPacket(), from) // answer at once so both sides list each other fast
             }
             Packet.TYPE_AUDIO -> {
                 val peer = peers.getOrPut(d.senderId) { Peer(d.senderId) }
@@ -203,7 +292,10 @@ class IntercomEngine(context: Context) {
                 }
             }
             Packet.TYPE_BYE -> {
-                peers.remove(d.senderId)?.let { Log.i(TAG, "peer left: ${it.name}") }
+                peers.remove(d.senderId)?.let {
+                    Log.i(TAG, "peer left: ${it.name}")
+                    if (it.announced) cues.play(Cue.LEAVE)
+                }
             }
         }
     }

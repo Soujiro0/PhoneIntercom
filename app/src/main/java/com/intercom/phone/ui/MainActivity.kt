@@ -35,9 +35,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 IntercomScreen(
                     actions = IntercomActions(
-                        joinWifi = ::joinWifi,
-                        host = ::hostNearby,
-                        joinNearby = ::joinNearby,
+                        start = ::start,
+                        joinNearby = { joinNearby(it) },
                         allowNearby = { withPermissions(Permissions.nearby()) {} },
                         leave = { IntercomService.stop(this) },
                         nearbySupported = WifiDirect.isSupported(this),
@@ -75,16 +74,20 @@ class MainActivity : ComponentActivity() {
                 c.status.value = "The intercom needs microphone permission."
                 return@withPermissions
             }
+            c.connectionMode.value = ConnectionMode.WIFI
             c.nearbyRole.value = NearbyRole.NONE
             c.nearbyTarget.value = null
             IntercomService.start(this)
         }
     }
 
-    private fun hostNearby() = startNearby(NearbyRole.HOST, null)
+    private fun start() {
+        if (c.connectionMode.value == ConnectionMode.NEARBY) startNearby(NearbyRole.AUTO, null) else joinWifi()
+    }
 
-    private fun joinNearby(target: NearbyHost?) {
-        if (target != null) c.channel.value = target.channel
+    /** Join a specific host from the Nearby list (adopts its channel). */
+    private fun joinNearby(target: NearbyHost) {
+        c.channel.value = target.channel
         startNearby(NearbyRole.CLIENT, target)
     }
 
