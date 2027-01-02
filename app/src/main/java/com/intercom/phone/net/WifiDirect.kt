@@ -192,7 +192,7 @@ object WifiDirect {
     private fun startAuto() {
         setRole(NearbyRole.AUTO)
         target = null
-        status(NearbyPhase.SEARCHING, "Looking for phones on \"${c.channel.value}\" nearby…")
+        status(NearbyPhase.SEARCHING, null)
         val now = System.currentTimeMillis()
         val known = c.nearbyHosts.value.firstOrNull { now - it.seenAt < FRESH_HOST_MS && sameChannel(it) }
         if (known != null) {

@@ -15,6 +15,7 @@ The phones connect in one of two ways:
 ```
 
 ## Features
+- **Made for a glance:** black background, one yellow that always means connected or talking, a big round talk button, and no clutter. Follows the phone's light or dark mode.
 - **One-tap Start:** joins a phone already on your channel nearby, or hosts if there is none. The app remembers your setup.
 - **Music first:** with a headset connected, music keeps full stereo quality and voices play over it. Music is lowered while someone talks (you can turn that off).
 - **Open mic (full duplex)** with a voice gate that follows background noise, so silence isn't sent, or **push-to-talk**, chosen per phone.
@@ -27,8 +28,8 @@ The phones connect in one of two ways:
 - **Notification controls:** Mute, Talk and Leave.
 
 ## Install
-1. Download `PhoneIntercom-v0.4-debug.apk` from [Releases](../../releases).
-2. Open it on the phone and allow "Install unknown apps" when asked. You can also run `adb install -r PhoneIntercom-v0.4-debug.apk`.
+1. Download `PhoneIntercom-v0.5-debug.apk` from [Releases](../../releases).
+2. Open it on the phone and allow "Install unknown apps" when asked. You can also run `adb install -r PhoneIntercom-v0.5-debug.apk`.
 3. Requires Android 8.0 (API 26) or newer.
 
 ## Use
@@ -76,7 +77,7 @@ running Android 9 or older has to accept a prompt when each phone joins.
 | `audio/AudioRouter.kt` | Headset / speaker routing |
 | `IntercomEngine.kt` | Wires it all together |
 | `IntercomService.kt` | Foreground service, locks, headset buttons, notification |
-| `ui/` | Jetpack Compose screen |
+| `ui/` | Jetpack Compose screens (`IntercomScreen.kt`) and theme (`Theme.kt`) |
 
 ## Build
 Requires JDK 17+ and the Android SDK (platform 36).
